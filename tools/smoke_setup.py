@@ -92,16 +92,27 @@ def restart_task():
     # Never substitute a direct launch. A stale process must not satisfy this test.
     ps(r"""
 $name = 'Couchside Agent'
-if (!(Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)) {
-    throw 'Agent was not running before scheduled task restart'
-}
+$exe=Join-Path $env:LOCALAPPDATA 'Couchside\agent\couchside-agent.exe'
+$task=Get-ScheduledTask -TaskName $name
+if ($task.Actions.Execute -ne $exe) { throw 'Unexpected scheduled action' }
+$prior=@(Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)
+if (!$prior.Count -or ($prior | Where-Object { $_.Path -ne $exe })) { throw 'Expected installed process only' }
 Stop-ScheduledTask -TaskName $name
+# Like Setup, handle a detached one-file child which Task Scheduler no longer owns.
+Start-Sleep -Seconds 2
+$left=@(Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)
+if ($left.Count) {
+    if ($left | Where-Object { $_.Path -ne $exe -or $_.Id -notin $prior.Id }) { throw 'Unexpected child process' }
+    Write-Host "Stopping remaining verified agent processes after task stop: $($left.Count)"
+    $left | Stop-Process -Force
+}
 $deadline = [DateTime]::UtcNow.AddSeconds(20)
 while ((Get-ScheduledTask -TaskName $name).State -eq 'Running' -or
        (Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)) {
     if ([DateTime]::UtcNow -ge $deadline) { throw 'Old task or agent survived stop' }
     Start-Sleep -Milliseconds 250
 }
+Write-Host 'Confirmed no previous agent is running before restarting the scheduled task'
 Start-ScheduledTask -TaskName $name
 """)
 
