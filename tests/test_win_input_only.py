@@ -5,6 +5,7 @@ Real loopback HTTP/WebSocket sessions and real decoders; only Win32/ViGEm
 backends are synthetic. These tests do not certify native Windows injection.
 """
 import base64
+import http.client
 import importlib.util
 import json
 import socket
@@ -162,7 +163,9 @@ class InputOnlyTests(unittest.TestCase):
     def test_default_and_explicit_gamepad_keep_legacy_hello_and_driver_failure(self):
         for mode in ('', 'mode=gamepad&'):
             c = self.connect(mode + 'name=Phone')
-            self.assertEqual(c.recv(), {'t': 'hello', 'dev': 'synthetic-pad', 'text': 'unicode'})
+            self.assertEqual(c.recv(), {'t': 'hello', 'dev': 'synthetic-pad',
+                                       'text': 'unicode', 'no_pad': False,
+                                       'camera_keys': ['w', 'a', 's', 'd']})
             c.send({'t': 'b', 'k': 'a', 'v': 1})
             self.assertEqual(c.barrier(), {'t': 'pong'})
             self.assertEqual(Device.created[-1].events, [('btn', 'a', 1)])
@@ -177,7 +180,8 @@ class InputOnlyTests(unittest.TestCase):
     def test_auth_and_invalid_mode_refused_before_upgrade(self):
         for query, token, status in [('mode=input', False, 401),
                 ('mode=unknown', True, 400), ('mode=', True, 400),
-                ('mode=input&mode=gamepad', True, 400)]:
+                ('mode=input&mode=gamepad', True, 400),
+                ('nopad=1&mode=gamepad', True, 400), ('nopad=1&nopad=0', True, 400)]:
             c = self.connect(query, token)
             self.assertEqual(c.status, status)
         self.assertFalse(w.GAMEPAD_SESSIONS)
@@ -306,6 +310,98 @@ class InputOnlyTests(unittest.TestCase):
             self.wait_for(lambda: w.GAMEPAD_HOLDER is None)
         self.assertIn(('btn', 'l', 0), mouse.events)
         self.assertEqual(mouse.destroyed, 1)
+
+    def test_nopad_camera_lease_and_handoff(self):
+        with patch.object(w, 'ViGEmGamepad', side_effect=RuntimeError('missing')) as pad:
+            c = self.connect('nopad=1')
+            hello = c.recv()
+            self.assertEqual(hello['dev'], 'keyboard only')
+            self.assertTrue(hello['no_pad'])
+            self.assertEqual(hello['camera_keys'], ['w', 'a', 's', 'd'])
+            keyboard = Keyboard.created[0]
+            for key in ('w', 'w', 'd'):
+                c.send({'t': 'kh', 'key': key, 'v': 1})
+            self.assertEqual(c.barrier(), {'t': 'pong'})
+            self.assertEqual(keyboard.events, [('camera', 'w', 1), ('camera', 'd', 1)])
+            self.wait_for(lambda: ('camera', 'w', 0) in keyboard.events)
+            self.wait_for(lambda: ('camera', 'd', 0) in keyboard.events)
+            c.send({'t': 'kh', 'key': 's', 'v': 1})
+            self.assertEqual(c.barrier(), {'t': 'pong'})
+            other = self.connect('mode=input')
+            self.assertEqual(other.recv()['mode'], 'input')
+            self.assertEqual(c.recv()['t'], 'released')
+            self.assertEqual(keyboard.events[-2:], [('camera', 's', 1), ('camera', 's', 0)])
+            c.send({'t': 'kh', 'key': 'a', 'v': 1})
+            self.assertEqual(c.barrier(), {'t': 'pong'})
+            self.assertNotIn(('camera', 'a', 1), keyboard.events)
+            pad.assert_not_called()
+
+    def test_disconnect_retries_blocked_camera_release_before_destroy(self):
+        c = self.connect('nopad=1')
+        self.assertTrue(c.recv()['no_pad'])
+        keyboard = Keyboard.created[0]
+        c.send({'t': 'kh', 'key': 'w', 'v': 1})
+        self.assertEqual(c.barrier(), {'t': 'pong'})
+        original = keyboard.emit
+        denied = threading.Event()
+        def once(events):
+            if not denied.is_set():
+                denied.set()
+                raise OSError('temporarily blocked')
+            original(events)
+        keyboard.emit = once
+        c.close()
+        self.wait_for(lambda: keyboard.destroyed == 1)
+        self.assertTrue(denied.is_set())
+        self.assertEqual(keyboard.events, [('camera', 'w', 1), ('camera', 'w', 0)])
+        self.assertFalse(w._CAMERA_KEY_ENTRIES)
+
+    def test_camera_privilege_guard_and_validation(self):
+        c = self.connect('nopad=1')
+        self.assertTrue(c.recv()['no_pad'])
+        keyboard = Keyboard.created[0]
+        frame = {'t': 'kh', 'key': 'w', 'v': 1}
+        with patch.object(w, '_foreground_is_elevated', return_value=True):
+            c.send(frame)
+            self.assertEqual(c.recv()['t'], 'blocked')
+            self.assertFalse(keyboard.events)
+        c.send(frame)
+        self.assertEqual(c.recv()['t'], 'resumed')
+        c.send(dict(frame, v=0))
+        self.assertEqual(c.barrier(), {'t': 'pong'})
+        self.assertEqual(keyboard.events, [('camera', 'w', 1), ('camera', 'w', 0)])
+        for update in ({'key': 'q'}, {'key': []}, {'v': True}, {'v': 2}):
+            with self.assertRaises(ValueError):
+                w.keyboard_events(dict(frame, **update))
+        c.send(dict(frame, key='q'))
+        self.assertEqual(c.recv()['t'], 'err')
+        self.assertEqual(c.recv()['opcode'], 8)
+
+    def test_air_mouse_local_page_and_authenticated_fixed_launch(self):
+        def request(method, route, host='localhost', auth=False):
+            conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
+            headers = {'Host': host}
+            if auth:
+                headers['Authorization'] = 'Bearer synthetic-test-token'
+            try:
+                conn.request(method, route, headers=headers)
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+        code, html = request('GET', '/air-mouse')
+        self.assertEqual(code, 200)
+        self.assertIn(b'Air Mouse setup', html)
+        self.assertNotIn(b'synthetic-test-token', html)
+        self.assertEqual(request('GET', '/air-mouse', host='other.invalid')[0], 403)
+        route = '/api/air-mouse/show'
+        with patch.object(w.os, 'startfile', create=True) as start, \
+                patch.object(w, '_BOX_POP_AT', [float('-inf')]):
+            self.assertEqual(request('POST', route)[0], 401)
+            start.assert_not_called()
+            self.assertEqual(request('POST', route + '?url=other', auth=True)[0], 200)
+            self.assertEqual(request('POST', route, auth=True)[0], 429)
+            start.assert_called_once_with('http://localhost:%d/air-mouse' % w.Handler.port)
 
     def test_input_capability_is_independent_of_vigem(self):
         with patch.object(w, 'vigem_ready', return_value=False):
