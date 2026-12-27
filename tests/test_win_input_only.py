@@ -149,7 +149,7 @@ class InputOnlyTests(unittest.TestCase):
             with w.GAMEPAD_LOCK:
                 entry = w.GAMEPAD_HOLDER
             c.close()
-            self.wait_for(lambda: w.GAMEPAD_HOLDER is None)
+            self.wait_for(lambda: w.GAMEPAD_HOLDER is None and Mouse.created[0].destroyed)
             self.assertIn(('btn', 'l', 0), Mouse.created[0].events)
             self.assertEqual(Mouse.created[0].destroyed, 1)
             # Stale held state cannot cause a disconnected input client to emit.
@@ -197,6 +197,26 @@ class InputOnlyTests(unittest.TestCase):
             self.assertEqual(c.recv()['opcode'], 8)
             self.wait_for(lambda: not w.GAMEPAD_SESSIONS)
         self.assertFalse(Device.created)
+
+    def test_waiter_disconnect_keeps_holder_dragging(self):
+        holder = self.connect()
+        self.assertEqual(holder.recv()['mode'], 'input')
+        holder.send({'t': 'mb', 'k': 'l', 'v': 1})
+        self.assertEqual(holder.barrier(), {'t': 'pong'})
+        mouse = w.GAMEPAD_HOLDER['mouse']
+        waiter = self.connect('name=Phone&handoff=ask')
+        self.assertEqual(waiter.recv()['t'], 'waiting')
+        self.assertEqual(holder.recv()['t'], 'control_request')
+        self.assertEqual(waiter.barrier(), {'t': 'pong'})  # waiter devices created
+        waiting_mouse = Mouse.created[1]
+        waiter.close()
+        self.wait_for(lambda: waiting_mouse.destroyed)
+        self.assertEqual(waiting_mouse.events, [])  # SendInput releases are global
+        self.assertIs(w.GAMEPAD_HOLDER['mouse'], mouse)
+        self.assertEqual(mouse.events, [('btn', 'l', 1)])
+        holder.close()
+        self.wait_for(lambda: w.GAMEPAD_HOLDER is None and mouse.destroyed)
+        self.assertEqual(mouse.events.count(('btn', 'l', 0)), 1)
 
     def test_mixed_handoff_deny_grant_force_and_disconnect_promotion(self):
         phone = self.connect('name=Phone')
@@ -307,7 +327,7 @@ class InputOnlyTests(unittest.TestCase):
         # the real receive boundary, after waking the blocked current read.
         with patch.object(w, 'ws_recv_frame', return_value=None):
             self.assertEqual(c.barrier(), {'t': 'pong'})
-            self.wait_for(lambda: w.GAMEPAD_HOLDER is None)
+            self.wait_for(lambda: w.GAMEPAD_HOLDER is None and mouse.destroyed)
         self.assertIn(('btn', 'l', 0), mouse.events)
         self.assertEqual(mouse.destroyed, 1)
 
