@@ -84,6 +84,11 @@ jobs:
 
       # One-off integration branch. Exercise these exact bytes on this runner.
       # No uploads or signing requests from a smoke branch.
+      - name: Check bootloader identity with synthetic Windows drive and USB parents
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/windows-setup-smoke-')
+        timeout-minutes: 2
+        run: python -B tools/test_dfu_serial.py -v
+
       - name: Exercise packaged install, saved-port upgrade and uninstall
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/windows-setup-smoke-')
         timeout-minutes: 12
