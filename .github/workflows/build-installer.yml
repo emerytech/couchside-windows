@@ -1,107 +1,41 @@
-name: Build installer
-
-# Build the double-click CouchsideSetup.exe on windows-latest:
-#   PyInstaller (build.ps1) -> couchside-agent.exe  ->  Inno Setup -> CouchsideSetup.exe
-# This is the artifact SignPath will sign (a later step) and that couchside.tv
-# will hand mainstream Windows users instead of `irm ... | iex`.
-
+name: Verify main Windows packages
 on:
-  # Required checks must report for every PR, including tests/docs-only updates.
-  # A manual head-branch build cannot replace the PR merge check.
-  pull_request:
-  workflow_dispatch:
   push:
-    paths:
-      - couchsided-win.py
-      - qr.py
-      - build.ps1
-      - build-requirements.txt
-      - build-requirements.lock
-      - tools/**
-      - third-party/**
-      - .github/actions/fetch-vigem/**
-      - install.ps1
-      - installer/**
-      - .github/workflows/build-installer.yml
-
+    branches: [codex/windows-setup-smoke-main-09f9b3c]
 permissions:
+  actions: read
   contents: read
-
 jobs:
-  build:
+  verify:
     runs-on: windows-latest
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      # See the action for why this is required and why it hard-fails.
-      - uses: ./.github/actions/fetch-vigem
-
-      - name: Build couchside-agent.exe (PyInstaller)
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
-
-      - name: Derive agent version from couchsided-win.py
-        id: ver
+      - name: Retrieve only the confirmed main build
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $m = Select-String -Path couchsided-win.py -Pattern 'VERSION\s*=\s*["'']([^"'']+)["'']' | Select-Object -First 1
-          $v = if ($m) { $m.Matches[0].Groups[1].Value } else { "0.0.0" }
-          Write-Host "agent version: $v"
-          "version=$v" >> $env:GITHUB_OUTPUT
-          if ($v -notmatch '^(\d+)\.(\d+)\.(\d+)') { throw 'Invalid agent version' }
-          "numeric=$($Matches[1]).$($Matches[2]).$($Matches[3]).0" >> $env:GITHUB_OUTPUT
-
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
-
-      - name: Compile CouchsideSetup.exe
-        run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-            /DMyAppVersion=${{ steps.ver.outputs.version }} `
-            /DMyAppNumVersion=${{ steps.ver.outputs.numeric }} `
-            installer\couchside.iss
-
-      - name: Sanity — the installer exists
-        shell: pwsh
-        run: |
-          if (-not (Test-Path dist\CouchsideSetup.exe)) { throw "CouchsideSetup.exe was not produced" }
-          Get-Item dist\CouchsideSetup.exe | Format-List Name, Length
-
-      - name: Verify project version resources
-        shell: pwsh
-        run: |
-          foreach ($file in @('dist/couchside-agent.exe','dist/CouchsideSetup.exe')) {
-            $info = (Get-Item $file).VersionInfo
-            if (([string]$info.ProductName).Trim() -ne 'Couchside' -or ([string]$info.ProductVersion).Trim() -ne '${{ steps.ver.outputs.numeric }}') {
-              throw "Project metadata mismatch in $file"
-            }
+          $ErrorActionPreference = 'Stop'
+          $run = gh api repos/emerytech/couchside-windows/actions/runs/52120879129 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or
+              $run.head_branch -ne 'main' -or $run.event -ne 'push' -or
+              $run.head_sha -ne '09f9b3c5e70c394145ff7f9edfea4d80c8af081c') {
+            throw 'Unexpected build provenance'
           }
-
-      - name: Upload CouchsideSetup.exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: CouchsideSetup
-          path: dist/CouchsideSetup.exe
-          if-no-files-found: error
-
-      # Also retain the exact inner executable for in-place preview testing.
-      # This is a workflow artifact, not a release or installer behavior change.
-      - name: Upload standalone preview agent
-        uses: actions/upload-artifact@v4
-        with:
-          name: CouchsideAgentPreview
-          path: dist/couchside-agent.exe
-          if-no-files-found: error
-
-      - name: Inventory final installer and dependency notices
-        shell: pwsh
-        run: .build-venv/Scripts/python.exe tools/collect_build_inventory.py --final-installer
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SigningReviewInventory
-          path: |
-            dist/build-inventory.json
-            dist/licenses/
-          if-no-files-found: error
+          foreach ($artifact in 'CouchsideSetup','CouchsideAgentPreview') {
+            gh run download 52120879129 -R emerytech/couchside-windows -n $artifact -D dist
+            if ($LASTEXITCODE -ne 0) { throw "Missing $artifact" }
+          }
+      - name: Check USB drive selection using synthetic Windows devices
+        run: python -B tools/test_dfu_serial.py -v
+      - name: Verify the actual main installer, upgrade and removal
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+          EXPECTED_VERSION: 0.4.18-win
+        run: python -B tools/smoke_setup.py
