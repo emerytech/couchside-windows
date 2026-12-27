@@ -1,4 +1,4 @@
-"""Exercise the current, unmodified Inno package on a fresh hosted runner only.
+"""Upgrade the published 0.4.17 installer on a fresh hosted runner only.
 
 The test installs twice so the second Setup must stop a live agent and update
 firewall rules without losing the settings, pairing token or TLS identity.
@@ -13,13 +13,23 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
+import tempfile
 import time
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "dist" / "CouchsideSetup.exe"
 AGENT = ROOT / "dist" / "couchside-agent.exe"
 PORT = 19010
 HOST = "127.0.0.1"
+# Public GitHub release v0.4.17-win. Never resolve "latest" for this test.
+PREVIOUS = "0.4.17-win"
+CANDIDATE = "0.4.18-win"
+OLD_SETUP_URL = ("https://github.com/emerytech/couchside-windows/releases/download/"
+                 "v0.4.17-win/CouchsideSetup.exe")
+OLD_SETUP_SIZE = 14736453
+OLD_SETUP_SHA = "02269b82df90e3395b17ae1163303b25b9c78f891ddde98ce121af3b0b6f95d3"
+OLD_AGENT_SHA = "2e5f4428decbcc2a07f2acb7c06b3bf1e869a780fb050a5da44b97925abda030"
 
 
 def require(ok, description):
@@ -34,7 +44,8 @@ def runner_only():
             and env.get("GITHUB_REPOSITORY", "").lower() == "emerytech/couchside-windows"
             and env.get("GITHUB_EVENT_NAME") == "push"
             and env.get("GITHUB_REF", "").startswith("refs/heads/codex/windows-setup-smoke-")
-            and env.get("EXPECTED_VERSION"), "Refusing outside the disposable Windows smoke job")
+            and env.get("EXPECTED_VERSION") == CANDIDATE,
+            "Refusing outside the disposable 0.4.18 Windows smoke job")
     require(ctypes.windll.shell32.IsUserAnAdmin(), "Cannot run Setup without an elevation prompt")
 
 
@@ -61,6 +72,38 @@ def run_setup(binary, stage):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def install_previous():
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+        setup = Path(tmp) / "CouchsideSetup.exe"
+        with urllib.request.urlopen(OLD_SETUP_URL, timeout=40) as resp:
+            require(resp.status == 200 and resp.geturl().startswith("https://"),
+                    "Unexpected previous release response")
+            payload = resp.read(OLD_SETUP_SIZE + 1)
+        require(len(payload) == OLD_SETUP_SIZE, "Wrong size for published 0.4.17 Setup")
+        setup.write_bytes(payload)
+        require(digest(setup) == OLD_SETUP_SHA, "Previous Setup SHA-256 mismatch")
+        print(f"Verified {PREVIOUS} Setup SHA-256 {OLD_SETUP_SHA}", flush=True)
+        run_setup(setup, "install-0.4.17")
+
+
+def restart_task():
+    # Never substitute a direct launch. A stale process must not satisfy this test.
+    ps(r"""
+$name = 'Couchside Agent'
+if (!(Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)) {
+    throw 'Agent was not running before scheduled task restart'
+}
+Stop-ScheduledTask -TaskName $name
+$deadline = [DateTime]::UtcNow.AddSeconds(20)
+while ((Get-ScheduledTask -TaskName $name).State -eq 'Running' -or
+       (Get-Process -Name 'couchside-agent' -ErrorAction SilentlyContinue)) {
+    if ([DateTime]::UtcNow -ge $deadline) { throw 'Old task or agent survived stop' }
+    Start-Sleep -Milliseconds 250
+}
+Start-ScheduledTask -TaskName $name
+""")
 
 
 def request(conn, route, headers=None):
@@ -93,8 +136,8 @@ def probe(port, token, cert, version):
             and reply["tls_fp"] == fp and reply["version"] == version, "Discovery mismatch")
 
 
-def check_installed(local, port, token):
-    require(digest(local / "agent/couchside-agent.exe") == digest(AGENT), "Agent payload mismatch")
+def check_installed(local, port, token, version, expected_agent):
+    require(digest(local / "agent/couchside-agent.exe") == expected_agent, "Agent payload mismatch")
     ps(r"""
 $task = Get-ScheduledTask -TaskName 'Couchside Agent'
 $exe = Join-Path $env:LOCALAPPDATA 'Couchside\agent\couchside-agent.exe'
@@ -128,14 +171,14 @@ if ($expected -band 4) { Write-Warning 'Active Public network. Rules also apply 
     deadline = time.monotonic() + 60
     while True:
         try:
-            probe(port, token, local / "tls/cert.pem", os.environ["EXPECTED_VERSION"])
+            probe(port, token, local / "tls/cert.pem", version)
             break
         except (OSError, KeyError, RuntimeError):
             if time.monotonic() >= deadline:
                 ps("Get-ScheduledTaskInfo -TaskName 'Couchside Agent' | Select-Object LastTaskResult")
                 raise
             time.sleep(1)
-    print(f"Verified HTTP, authenticated TLS and UDP discovery on port {port}", flush=True)
+    print(f"Verified {version} HTTP, authenticated TLS and UDP discovery on port {port}", flush=True)
 
 
 def main():
@@ -143,7 +186,9 @@ def main():
     data = Path(os.environ["ProgramData"]) / "Couchside"
     local = Path(os.environ["LOCALAPPDATA"]) / "Couchside"
     require(not data.exists() and not local.exists(), "Found an existing Couchside installation")
-    print(f"Setup SHA-256 {digest(SETUP)}\nAgent SHA-256 {digest(AGENT)}", flush=True)
+    candidate_agent = digest(AGENT)
+    require(candidate_agent != OLD_AGENT_SHA, "Refusing to test a same-agent reinstall")
+    print(f"Setup SHA-256 {digest(SETUP)}\nAgent SHA-256 {candidate_agent}", flush=True)
     ps(r"""
 if ((Get-ScheduledTask | Where-Object TaskName -eq 'Couchside Agent') -or
     (Get-Process | Where-Object ProcessName -eq 'couchside-agent') -or
@@ -158,12 +203,12 @@ New-NetFirewallRule -DisplayName 'CI isolation UDP' -Direction Inbound -Action B
 """)
     config = data / "config.json"
     token_file = data / "token"
-    run_setup(SETUP, "install")
+    install_previous()
     token = token_file.read_text(encoding="ascii")
     require(len(token) == 48, "Missing installation token")
     settings = json.loads(config.read_text(encoding="utf-8"))
     require(settings["port"] == 8787, "Incorrect default port")
-    check_installed(local, 8787, token)
+    check_installed(local, 8787, token, PREVIOUS, OLD_AGENT_SHA)
     key = digest(local / "tls/key.pem")
     settings.update(port=PORT, test_preserve={"label": "Steam \u03bb", "flags": [True, False]})
     config.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
@@ -171,11 +216,15 @@ New-NetFirewallRule -DisplayName 'CI isolation UDP' -Direction Inbound -Action B
     # Model a stale legacy duplicate without opening any additional port.
     ps("New-NetFirewallRule -DisplayName 'Couchside Agent' -Direction Inbound -Action Allow "
        "-Enabled False -Protocol TCP -LocalPort 8787 -Profile Private | Out-Null")
-    run_setup(SETUP, "reinstall")
-    check_installed(local, PORT, token)
-    require(digest(local / "tls/key.pem") == key, "Pairing TLS identity changed")
-    require(token_file.read_text(encoding="ascii") == token and digest(config) == saved,
-            "Setup changed the existing token or config")
+    run_setup(SETUP, "upgrade-0.4.18")
+    for stage in ("upgrade", "scheduled task restart"):
+        if stage == "scheduled task restart":
+            restart_task()
+        check_installed(local, PORT, token, CANDIDATE, candidate_agent)
+        require(digest(local / "tls/key.pem") == key, "Pairing TLS identity changed")
+        require(token_file.read_text(encoding="ascii") == token and digest(config) == saved,
+                "Existing token or config changed")
+        print(f"Pairing and custom config retained after {stage}", flush=True)
     uninstaller, = (local / "bootstrap").glob("unins*.exe")
     run_setup(uninstaller, "uninstall")
     ps(r"""
@@ -188,7 +237,7 @@ if ((Get-ScheduledTask | Where-Object TaskName -eq 'Couchside Agent') -or
     require(not (local / "agent").exists() and not uninstaller.exists(), "Incomplete removal")
     require(token_file.read_text(encoding="ascii") == token and digest(config) == saved,
             "Uninstall must preserve pairing and settings")
-    print("PASS clean install, saved-port reinstall, duplicate cleanup and uninstall")
+    print(f"PASS {PREVIOUS} to {CANDIDATE}, saved port, pairing, task restart and uninstall")
 
 
 if __name__ == "__main__":
